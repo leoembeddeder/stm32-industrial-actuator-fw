@@ -167,6 +167,14 @@ void actuator_fsm_step(actuator_fsm_t *fsm,
                     fsm->state = STATE_MOVING;
                     fsm->state_elapsed_ms = 0U;
                     pid_reset(&fsm->pid);
+                    drive = pid_compute(&fsm->pid,
+                                        (float)target,
+                                        (float)sensors->position_permille);
+                    drive = clamp_i32(drive,
+                                      ACTUATOR_DRIVE_MIN,
+                                      ACTUATOR_DRIVE_MAX);
+                    brake = false;
+                    fsm->state_elapsed_ms += ACTUATOR_TICK_MS;
                 }
             }
             break;
@@ -235,6 +243,14 @@ void actuator_fsm_step(actuator_fsm_t *fsm,
                 fsm->state = STATE_MOVING;
                 fsm->state_elapsed_ms = 0U;
                 pid_reset(&fsm->pid);
+                drive = pid_compute(&fsm->pid,
+                                    (float)target,
+                                    (float)sensors->position_permille);
+                drive = clamp_i32(drive,
+                                  ACTUATOR_DRIVE_MIN,
+                                  ACTUATOR_DRIVE_MAX);
+                brake = false;
+                fsm->state_elapsed_ms += ACTUATOR_TICK_MS;
             }
             break;
 
