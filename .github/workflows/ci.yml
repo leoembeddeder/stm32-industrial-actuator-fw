@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host GCC and ARM Cortex-M4 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc gcc-arm-none-eabi
+
+      - name: Build and run host unit tests (C11 strict)
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -Iinclude \
+            src/pid_controller.c \
+            src/actuator_fsm.c \
+            src/ring_buffer.c \
+            src/modbus_rtu.c \
+            src/hal_stm32_port.c \
+            tests/test_runner.c \
+            -o test_runner
+          ./test_runner
+
+      - name: Cross-compile firmware modules for STM32F4 Cortex-M4
+        run: |
+          mkdir -p build/arm
+          for f in src/*.c; do
+            arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -std=c11 -Wall -Wextra -Werror -Iinclude -c "$f" -o "build/arm/$(basename "$f" .c).o"
+            arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -std=c11 -Wall -Wextra -Werror -DSTM32F4 -Iinclude -c "$f" -o "build/arm/$(basename "$f" .c)_stm32f4.o"
+          done
