@@ -10,6 +10,9 @@ add_library(actuator_fw STATIC
     src/actuator_fsm.c
     src/ring_buffer.c
     src/modbus_rtu.c
+    src/nvm_store.c
+    src/actuator_modbus_map.c
+    src/actuator_app.c
     src/hal_stm32_port.c
 )
 
@@ -22,6 +25,8 @@ target_compile_options(actuator_fw PRIVATE
     -Wextra
     -Werror
 )
+
+target_link_libraries(actuator_fw PUBLIC m)
 
 enable_testing()
 

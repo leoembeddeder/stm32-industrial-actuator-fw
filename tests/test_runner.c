@@ -8,6 +8,7 @@ static float test_abs_f(float x)
     return (x < 0.0f) ? -x : x;
 }
 
+#include "actuator_app.h"
 #include "actuator_fsm.h"
 #include "actuator_modbus_map.h"
 #include "actuator_types.h"
@@ -1354,6 +1355,83 @@ static void test_nvm_dual_bank_torn_write_recovery_and_blackbox(void)
     TEST_ASSERT_EQ_U32(NVM_BLACKBOX_CAP, reboot_p.blackbox_count);
 }
 
+static void test_actuator_app_e2e_hw_break_blackbox_and_reboot(void)
+{
+    hal_stub_reset();
+    hal_stub_flash_reset_all();
+    hal_stub_set_adc_mv((uint8_t)HAL_ADC_CH_POSITION_FB, 1650U); /* 500 permille */
+    hal_stub_set_adc_mv((uint8_t)HAL_ADC_CH_MOTOR_CURR, 150U);   /* 300 mA */
+
+    static actuator_app_t app;
+    TEST_ASSERT_TRUE(actuator_app_init(&app));
+    TEST_ASSERT_EQ_INT(NVM_LOAD_DEFAULTS, app.boot_nvm_status);
+    TEST_ASSERT_TRUE(hal_stub_get_brake_engaged());
+
+    /* Advance past init settle (50 ms). */
+    for (int i = 0; i < 6; i++) {
+        hal_stub_advance_tick_ms(ACTUATOR_TICK_MS);
+        actuator_app_step_10ms(&app, hal_get_tick_ms());
+    }
+    TEST_ASSERT_EQ_INT(STATE_IDLE, app.last_out.state);
+
+    /* Send FC16 via RX ring buffer: CTRL=MOVE_ENABLE (1), TARGET=800 (0x0320). */
+    uint8_t req[13] = {
+        0x01U, 0x10U, 0x00U, 0x00U, 0x00U, 0x02U, 0x04U,
+        0x00U, 0x01U, 0x03U, 0x20U, 0x00U, 0x00U
+    };
+    build_req_with_crc(req, 11U);
+    hal_stub_rx_inject_frame(req, sizeof(req));
+    actuator_app_poll_comm(&app, hal_get_tick_ms(), hal_get_tick_us());
+    hal_stub_advance_tick_us(2500U); /* > T3.5 */
+    actuator_app_poll_comm(&app, hal_get_tick_ms(), hal_get_tick_us());
+
+    /* Drain async TX reply so DE/RE releases cleanly. */
+    uint8_t reply[16];
+    TEST_ASSERT_EQ_U32(8U, hal_stub_tx_drain_step(reply, sizeof(reply)));
+    TEST_ASSERT_TRUE(modbus_validate_crc(reply, 8U));
+    TEST_ASSERT_FALSE(hal_stub_get_rs485_dir());
+
+    /* Next control step engages motor toward 800 permille. */
+    hal_stub_advance_tick_ms(ACTUATOR_TICK_MS);
+    actuator_app_step_10ms(&app, hal_get_tick_ms());
+    TEST_ASSERT_EQ_INT(STATE_MOVING, app.last_out.state);
+    TEST_ASSERT_FALSE(hal_stub_get_brake_engaged());
+    TEST_ASSERT_TRUE(hal_stub_get_last_pwm() > 0);
+
+    /* Trigger TIM1_BKIN hardware break -> immediate SAFE_STOP + blackbox entry! */
+    hal_stub_set_hw_break(true);
+    hal_stub_advance_tick_ms(ACTUATOR_TICK_MS);
+    actuator_app_step_10ms(&app, hal_get_tick_ms());
+    TEST_ASSERT_EQ_INT(STATE_SAFE_STOP, app.last_out.state);
+    TEST_ASSERT_EQ_INT(0, hal_stub_get_last_pwm());
+    TEST_ASSERT_TRUE(hal_stub_get_brake_engaged());
+    TEST_ASSERT_EQ_U32(1U, app.nvm_payload.blackbox_count);
+    TEST_ASSERT_TRUE((app.nvm_payload.blackbox[0].fault_mask & FAULT_HW_BREAK) != 0U);
+
+    /* Clear HW break and issue FAULT_RESET + NVM_SAVE via FC06, then reboot! */
+    hal_stub_set_hw_break(false);
+    uint8_t rst_req[8] = {0x01U, 0x06U, 0x00U, 0x00U, 0x00U,
+                        (uint8_t)(MB_CTRL_FAULT_RESET | MB_CTRL_NVM_SAVE), 0x00U, 0x00U};
+    build_req_with_crc(rst_req, 6U);
+    hal_stub_rx_inject_frame(rst_req, sizeof(rst_req));
+    actuator_app_poll_comm(&app, hal_get_tick_ms(), hal_get_tick_us());
+    hal_stub_advance_tick_us(2500U);
+    actuator_app_poll_comm(&app, hal_get_tick_ms(), hal_get_tick_us());
+    (void)hal_stub_tx_drain_step(reply, sizeof(reply));
+
+    hal_stub_advance_tick_ms(ACTUATOR_TICK_MS);
+    actuator_app_step_10ms(&app, hal_get_tick_ms());
+    TEST_ASSERT_EQ_INT(STATE_IDLE, app.last_out.state);
+
+    /* Reboot app context from Flash (without resetting flash!): blackbox & cycle_count survive. */
+    hal_stub_reset();
+    static actuator_app_t rebooted;
+    TEST_ASSERT_TRUE(actuator_app_init(&rebooted));
+    TEST_ASSERT_EQ_INT(NVM_LOAD_OK, rebooted.boot_nvm_status);
+    TEST_ASSERT_EQ_U32(1U, rebooted.nvm_payload.blackbox_count);
+    TEST_ASSERT_TRUE(rebooted.fsm.cycle_count >= 1U);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Test Runner Entry Point                                                    */
 /* -------------------------------------------------------------------------- */
@@ -1409,6 +1487,7 @@ int main(void)
     RUN_TEST(test_nonblocking_async_tx_and_de_re_concurrency);
     RUN_TEST(test_register_tearing_and_state_gated_writes);
     RUN_TEST(test_nvm_dual_bank_torn_write_recovery_and_blackbox);
+    RUN_TEST(test_actuator_app_e2e_hw_break_blackbox_and_reboot);
 
     printf("\nSummary: %d/%d tests passed (%d failed)\n",
            s_tests_run - s_tests_failed, s_tests_run, s_tests_failed);
