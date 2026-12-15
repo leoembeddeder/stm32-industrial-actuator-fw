@@ -9,19 +9,21 @@ extern "C" {
 #endif
 
 /**
- * @brief Discrete PID configuration parameters.
+ * @brief Discrete PID configuration parameters for geared actuator control.
  */
 typedef struct {
-    float kp;             /**< Proportional gain. */
-    float ki;             /**< Integral gain (1/s scaled). */
-    float kd;             /**< Derivative gain (s scaled). */
-    float dt_s;           /**< Fixed sample period in seconds (> 0). */
-    float out_min;        /**< Minimum output clamp (e.g., -1000.0f). */
-    float out_max;        /**< Maximum output clamp (e.g., 1000.0f). */
-    float integral_min;   /**< Anti-windup integral state lower clamp. */
-    float integral_max;   /**< Anti-windup integral state upper clamp. */
-    float deadband;       /**< Error deadband around setpoint (>= 0). */
-    float d_filter_alpha; /**< Derivative LPF alpha in (0.0f, 1.0f]. */
+    float kp;                  /**< Proportional gain. */
+    float ki;                  /**< Integral gain (1/s scaled). */
+    float kd;                  /**< Derivative gain (s scaled). */
+    float dt_s;                /**< Fixed sample period in seconds (> 0). */
+    float out_min;             /**< Minimum output clamp (e.g., -1000.0f). */
+    float out_max;             /**< Maximum output clamp (e.g., 1000.0f). */
+    float integral_min;        /**< Anti-windup integral state lower clamp. */
+    float integral_max;        /**< Anti-windup integral state upper clamp. */
+    float deadband;            /**< Error deadband around setpoint (>= 0). */
+    float d_filter_alpha;      /**< Derivative LPF alpha in (0.0f, 1.0f]. */
+    float min_effective_drive; /**< Stiction deadzone compensation >= 0 (0 = off). */
+    float max_slew_per_step;   /**< Max drive delta per step >= 0 (0 = unlimited). */
 } pid_config_t;
 
 /**
@@ -32,33 +34,34 @@ typedef struct {
     float        integral;
     float        prev_measurement;
     float        prev_derivative;
+    float        prev_output;
     bool         initialized;
 } pid_controller_t;
 
 /**
+ * @brief Validate a PID configuration struct.
+ */
+bool pid_config_is_valid(const pid_config_t *cfg);
+
+/**
  * @brief Initialize PID controller with validated configuration.
- *
- * @param pid Pointer to PID instance.
- * @param cfg Pointer to configuration struct.
- * @return true on valid configuration, false otherwise.
  */
 bool pid_init(pid_controller_t *pid, const pid_config_t *cfg);
 
 /**
- * @brief Reset PID integrator and derivative history.
- *
- * @param pid Pointer to PID instance.
+ * @brief Update PID gains/limits online without wiping integrator state.
+ */
+bool pid_update_config(pid_controller_t *pid, const pid_config_t *cfg);
+
+/**
+ * @brief Reset PID integrator, derivative history, and slew memory.
  */
 void pid_reset(pid_controller_t *pid);
 
 /**
  * @brief Execute one discrete PID step with derivative-on-measurement,
- *        deadband suppression, and conditional-integration anti-windup.
- *
- * @param pid         Pointer to PID instance.
- * @param setpoint    Target value.
- * @param measurement Current process variable.
- * @return Clamped signed integer drive command in [out_min, out_max].
+ *        deadzone compensation, slew-rate limiting, and conditional-integration
+ *        anti-windup.
  */
 int32_t pid_compute(pid_controller_t *pid, float setpoint, float measurement);
 

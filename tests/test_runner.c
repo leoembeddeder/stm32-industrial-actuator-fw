@@ -103,32 +103,56 @@ static pid_config_t make_default_pid_cfg(void)
     cfg.integral_max = 500.0f;
     cfg.deadband = 5.0f;
     cfg.d_filter_alpha = 1.0f;
+    cfg.min_effective_drive = 0.0f;
+    cfg.max_slew_per_step = 0.0f;
     return cfg;
 }
 
 static actuator_fsm_config_t make_default_fsm_cfg(void)
 {
     actuator_fsm_config_t cfg;
-    cfg.max_current_ma = 2500U;
-    cfg.sensor_min_mv = 400U;
-    cfg.sensor_max_mv = 4600U;
+    cfg.rated_current_ma = 1500U;
+    cfg.hard_current_ma = 4500U;
+    cfg.i2t_trip_a2_ms = 2000U;
+    cfg.inrush_blank_ms = 50U;
+    cfg.sensor_min_mv = 200U;
+    cfg.sensor_max_mv = 3100U;
     cfg.comm_timeout_ms = 1000U;
+    cfg.require_comm_on_boot = false;
     cfg.travel_timeout_ms = 500U;
-    cfg.calibration_time_ms = 100U;
-    cfg.position_tolerance = 10;
+    cfg.stall_min_progress_permille = 15;
+    cfg.stall_min_drive = 100;
+    cfg.arrival_tolerance = 8;
+    cfg.reengage_tolerance = 20;
+    cfg.settle_confirm_ms = 20U;
     cfg.init_settle_ms = 30U;
+    cfg.cal_drive = 300;
+    cfg.cal_stall_current_ma = 1800U;
+    cfg.cal_still_mv = 8U;
+    cfg.cal_stall_confirm_ms = 40U;
+    cfg.cal_timeout_ms = 2000U;
+    cfg.cal_min_span_mv = 800U;
+    cfg.default_min_mv = 300U;
+    cfg.default_max_mv = 3000U;
     return cfg;
+}
+
+static uint16_t permille_to_mv(int32_t permille, uint16_t min_mv, uint16_t max_mv)
+{
+    int32_t span = (int32_t)max_mv - (int32_t)min_mv;
+    return (uint16_t)((int32_t)min_mv + ((permille * span) / 1000));
 }
 
 static actuator_sensor_data_t make_nominal_sensors(void)
 {
     actuator_sensor_data_t s;
-    s.feedback_mv = 2500U;
-    s.position_permille = 500;
+    s.feedback_mv = permille_to_mv(500, 300U, 3000U); /* 1650 mV -> 500‰ */
     s.motor_current_ma = 400U;
     s.estop_active = false;
+    s.hw_break_tripped = false;
     s.timestamp_ms = 100U;
     s.last_comm_rx_ms = 100U;
+    s.comm_seen = true;
     return s;
 }
 
@@ -274,6 +298,35 @@ static void test_pid_reset_clears_state(void)
     pid_reset(&pid);
     TEST_ASSERT_FALSE(pid.initialized);
     TEST_ASSERT_TRUE(test_abs_f(pid.integral) == 0.0f);
+    TEST_ASSERT_TRUE(test_abs_f(pid.prev_output) == 0.0f);
+}
+
+static void test_pid_slew_limit_and_stiction_deadzone(void)
+{
+    pid_controller_t pid;
+    pid_config_t cfg = make_default_pid_cfg();
+    cfg.kp = 1.0f;
+    cfg.ki = 20.0f;
+    cfg.kd = 0.0f;
+    cfg.deadband = 2.0f;
+    cfg.min_effective_drive = 150.0f;
+    cfg.max_slew_per_step = 100.0f;
+    TEST_ASSERT_TRUE(pid_init(&pid, &cfg));
+
+    /* Small error outside deadband gets boosted to min_effective_drive,
+       then clamped by max_slew_per_step from prev_output=0 -> 100. */
+    int32_t out1 = pid_compute(&pid, 510.0f, 500.0f);
+    TEST_ASSERT_EQ_INT(100, out1);
+
+    /* Next step slews smoothly up to min_effective_drive (150) without winding up
+       integrator while slew-limited on step 1. */
+    float integral_after_slew = pid.integral;
+    int32_t out2 = pid_compute(&pid, 510.0f, 500.0f);
+    TEST_ASSERT_EQ_INT(150, out2);
+    TEST_ASSERT_TRUE(pid.integral >= integral_after_slew);
+
+    /* Non-finite inputs are rejected cleanly. */
+    TEST_ASSERT_FALSE(pid_compute(&pid, 0.0f / 0.0f, 500.0f) != 0);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -301,7 +354,7 @@ static void test_fsm_init_to_idle_transition(void)
     TEST_ASSERT_TRUE(out.brake_engaged);
 }
 
-static void test_fsm_move_to_holding_on_arrival(void)
+static void test_fsm_move_to_holding_with_hysteresis(void)
 {
     actuator_fsm_t fsm;
     actuator_fsm_config_t fcfg = make_default_fsm_cfg();
@@ -323,21 +376,44 @@ static void test_fsm_move_to_holding_on_arrival(void)
     TEST_ASSERT_TRUE(out.motor_drive > 0);
     TEST_ASSERT_FALSE(out.brake_engaged);
 
-    /* Simulate arrival within tolerance. */
-    sensors.position_permille = 795;
+    /* Simulate arrival within arrival_tolerance (8): must dwell settle_confirm_ms (20ms). */
+    sensors.feedback_mv = permille_to_mv(795, 300U, 3000U);
+    sensors.timestamp_ms += ACTUATOR_TICK_MS;
+    sensors.last_comm_rx_ms = sensors.timestamp_ms;
+    actuator_fsm_step(&fsm, &cmd, &sensors, &out);
+    TEST_ASSERT_EQ_INT(STATE_MOVING, out.state);
+
     sensors.timestamp_ms += ACTUATOR_TICK_MS;
     sensors.last_comm_rx_ms = sensors.timestamp_ms;
     actuator_fsm_step(&fsm, &cmd, &sensors, &out);
     TEST_ASSERT_EQ_INT(STATE_HOLDING, out.state);
     TEST_ASSERT_EQ_INT(0, out.motor_drive);
     TEST_ASSERT_TRUE(out.brake_engaged);
+
+    /* Drift of 12 permille (> arrival_tolerance 8, <= reengage_tolerance 20)
+       must NOT re-engage motor (prevents chattering). */
+    sensors.feedback_mv = permille_to_mv(788, 300U, 3000U);
+    sensors.timestamp_ms += ACTUATOR_TICK_MS;
+    sensors.last_comm_rx_ms = sensors.timestamp_ms;
+    actuator_fsm_step(&fsm, &cmd, &sensors, &out);
+    TEST_ASSERT_EQ_INT(STATE_HOLDING, out.state);
+    TEST_ASSERT_TRUE(out.brake_engaged);
+
+    /* Drift beyond reengage_tolerance (25 permille) re-engages MOVING. */
+    sensors.feedback_mv = permille_to_mv(775, 300U, 3000U);
+    sensors.timestamp_ms += ACTUATOR_TICK_MS;
+    sensors.last_comm_rx_ms = sensors.timestamp_ms;
+    actuator_fsm_step(&fsm, &cmd, &sensors, &out);
+    TEST_ASSERT_EQ_INT(STATE_MOVING, out.state);
+    TEST_ASSERT_FALSE(out.brake_engaged);
 }
 
-static void test_fsm_calibration_cycle(void)
+static void test_fsm_endstop_calibration_inverted_wiring(void)
 {
     actuator_fsm_t fsm;
     actuator_fsm_config_t fcfg = make_default_fsm_cfg();
-    fcfg.calibration_time_ms = 40U;
+    fcfg.inrush_blank_ms = 20U;
+    fcfg.cal_stall_confirm_ms = 30U;
     pid_config_t pcfg = make_default_pid_cfg();
     TEST_ASSERT_TRUE(actuator_fsm_init(&fsm, &fcfg, &pcfg));
 
@@ -347,15 +423,44 @@ static void test_fsm_calibration_cycle(void)
 
     actuator_command_t cmd = make_idle_cmd();
     cmd.calibrate_req = true;
-
     sensors.timestamp_ms += ACTUATOR_TICK_MS;
     sensors.last_comm_rx_ms = sensors.timestamp_ms;
     actuator_fsm_step(&fsm, &cmd, &sensors, &out);
     TEST_ASSERT_EQ_INT(STATE_CALIBRATING, out.state);
-    TEST_ASSERT_FALSE(out.calibrated);
+    TEST_ASSERT_EQ_INT(CAL_PHASE_SEEK_MIN, out.cal_phase);
 
     cmd.calibrate_req = false;
-    for (int i = 0; i < 4; i++) {
+    /* Simulate inverted potentiometer: closed stop is at 2850 mV, open stop at 450 mV. */
+    sensors.feedback_mv = 2850U;
+    sensors.motor_current_ma = 2100U;
+    for (int i = 0; i < 6; i++) {
+        sensors.timestamp_ms += ACTUATOR_TICK_MS;
+        sensors.last_comm_rx_ms = sensors.timestamp_ms;
+        actuator_fsm_step(&fsm, &cmd, &sensors, &out);
+    }
+    TEST_ASSERT_EQ_INT(CAL_PHASE_SETTLE_MIN, out.cal_phase);
+    TEST_ASSERT_EQ_INT(0, out.motor_drive);
+
+    /* Wait 100 ms settle + seek max at 450 mV. */
+    sensors.motor_current_ma = 300U;
+    for (int i = 0; i < 10; i++) {
+        sensors.timestamp_ms += ACTUATOR_TICK_MS;
+        sensors.last_comm_rx_ms = sensors.timestamp_ms;
+        actuator_fsm_step(&fsm, &cmd, &sensors, &out);
+    }
+    TEST_ASSERT_EQ_INT(CAL_PHASE_SEEK_MAX, out.cal_phase);
+
+    sensors.feedback_mv = 450U;
+    sensors.motor_current_ma = 2100U;
+    for (int i = 0; i < 6; i++) {
+        sensors.timestamp_ms += ACTUATOR_TICK_MS;
+        sensors.last_comm_rx_ms = sensors.timestamp_ms;
+        actuator_fsm_step(&fsm, &cmd, &sensors, &out);
+    }
+    TEST_ASSERT_EQ_INT(CAL_PHASE_SETTLE_MAX, out.cal_phase);
+
+    sensors.motor_current_ma = 300U;
+    for (int i = 0; i < 10; i++) {
         sensors.timestamp_ms += ACTUATOR_TICK_MS;
         sensors.last_comm_rx_ms = sensors.timestamp_ms;
         actuator_fsm_step(&fsm, &cmd, &sensors, &out);
@@ -363,13 +468,21 @@ static void test_fsm_calibration_cycle(void)
 
     TEST_ASSERT_EQ_INT(STATE_IDLE, out.state);
     TEST_ASSERT_TRUE(out.calibrated);
-    TEST_ASSERT_EQ_INT(0, out.motor_drive);
+    TEST_ASSERT_TRUE(fsm.cal.inverted);
+    TEST_ASSERT_EQ_U32(2850U, fsm.cal.min_mv);
+    TEST_ASSERT_EQ_U32(450U, fsm.cal.max_mv);
+    TEST_ASSERT_EQ_INT(1000, actuator_fsm_scale_position(&fsm, 450U));
+    TEST_ASSERT_EQ_INT(0, actuator_fsm_scale_position(&fsm, 2850U));
 }
 
-static void test_fsm_overcurrent_fault_forces_zero_drive(void)
+static void test_fsm_inrush_blanking_vs_i2t_and_hard_short(void)
 {
     actuator_fsm_t fsm;
     actuator_fsm_config_t fcfg = make_default_fsm_cfg();
+    fcfg.rated_current_ma = 1500U;
+    fcfg.hard_current_ma = 4500U;
+    fcfg.i2t_trip_a2_ms = 500U; /* 0.5 A^2*s */
+    fcfg.inrush_blank_ms = 60U;
     pid_config_t pcfg = make_default_pid_cfg();
     TEST_ASSERT_TRUE(actuator_fsm_init(&fsm, &fcfg, &pcfg));
 
@@ -380,22 +493,43 @@ static void test_fsm_overcurrent_fault_forces_zero_drive(void)
     actuator_command_t cmd = make_idle_cmd();
     cmd.move_enable = true;
     cmd.target_permille = 900;
-    sensors.timestamp_ms += ACTUATOR_TICK_MS;
-    sensors.last_comm_rx_ms = sensors.timestamp_ms;
-    actuator_fsm_step(&fsm, &cmd, &sensors, &out);
-    TEST_ASSERT_EQ_INT(STATE_MOVING, out.state);
 
-    /* Inject motor overcurrent. */
-    sensors.motor_current_ma = 3100U;
-    sensors.timestamp_ms += ACTUATOR_TICK_MS;
-    sensors.last_comm_rx_ms = sensors.timestamp_ms;
-    actuator_fsm_step(&fsm, &cmd, &sensors, &out);
+    /* 50 ms startup inrush at 3500 mA (< hard_current_ma) must NOT trip I2t. */
+    sensors.motor_current_ma = 3500U;
+    for (int i = 0; i < 5; i++) {
+        sensors.feedback_mv += 15U;
+        sensors.timestamp_ms += ACTUATOR_TICK_MS;
+        sensors.last_comm_rx_ms = sensors.timestamp_ms;
+        actuator_fsm_step(&fsm, &cmd, &sensors, &out);
+        TEST_ASSERT_EQ_INT(STATE_MOVING, out.state);
+    }
+    TEST_ASSERT_EQ_U32(0U, out.i2t_load_permille);
 
+    /* Sustained 3500 mA past blanking accumulates I2t and trips FAULT_OVERCURRENT. */
+    for (int i = 0; i < 12; i++) {
+        sensors.feedback_mv += 10U;
+        sensors.timestamp_ms += ACTUATOR_TICK_MS;
+        sensors.last_comm_rx_ms = sensors.timestamp_ms;
+        actuator_fsm_step(&fsm, &cmd, &sensors, &out);
+        if (out.state == STATE_FAULT) {
+            break;
+        }
+    }
     TEST_ASSERT_EQ_INT(STATE_FAULT, out.state);
     TEST_ASSERT_EQ_INT(0, out.motor_drive);
     TEST_ASSERT_TRUE(out.brake_engaged);
-    TEST_ASSERT_EQ_U32(FAULT_OVERCURRENT, out.active_faults);
     TEST_ASSERT_EQ_U32(FAULT_OVERCURRENT, out.latched_faults);
+
+    /* Hard short (> 4500 mA) trips in 1 tick even during idle/blanking. */
+    TEST_ASSERT_TRUE(actuator_fsm_init(&fsm, &fcfg, &pcfg));
+    sensors = make_nominal_sensors();
+    advance_fsm_to_idle(&fsm, &sensors, &out);
+    sensors.motor_current_ma = 4800U;
+    sensors.timestamp_ms += ACTUATOR_TICK_MS;
+    sensors.last_comm_rx_ms = sensors.timestamp_ms;
+    actuator_fsm_step(&fsm, &cmd, &sensors, &out);
+    TEST_ASSERT_EQ_INT(STATE_FAULT, out.state);
+    TEST_ASSERT_EQ_U32(FAULT_OVERCURRENT, out.active_faults);
 }
 
 static void test_fsm_sensor_range_fault(void)
@@ -410,7 +544,7 @@ static void test_fsm_sensor_range_fault(void)
     advance_fsm_to_idle(&fsm, &sensors, &out);
 
     actuator_command_t cmd = make_idle_cmd();
-    sensors.feedback_mv = 150U; /* Under sensor_min_mv (400 mV). */
+    sensors.feedback_mv = 100U; /* Under sensor_min_mv (200 mV). */
     sensors.timestamp_ms += ACTUATOR_TICK_MS;
     sensors.last_comm_rx_ms = sensors.timestamp_ms;
     actuator_fsm_step(&fsm, &cmd, &sensors, &out);
@@ -441,11 +575,12 @@ static void test_fsm_comm_timeout_fault(void)
     TEST_ASSERT_EQ_U32(FAULT_COMM_TIMEOUT, out.active_faults);
 }
 
-static void test_fsm_travel_timeout_fault(void)
+static void test_fsm_stall_watchdog_immune_to_setpoint_jitter(void)
 {
     actuator_fsm_t fsm;
     actuator_fsm_config_t fcfg = make_default_fsm_cfg();
-    fcfg.travel_timeout_ms = 30U;
+    fcfg.travel_timeout_ms = 50U;
+    fcfg.stall_min_progress_permille = 15;
     pid_config_t pcfg = make_default_pid_cfg();
     TEST_ASSERT_TRUE(actuator_fsm_init(&fsm, &fcfg, &pcfg));
 
@@ -457,10 +592,15 @@ static void test_fsm_travel_timeout_fault(void)
     cmd.move_enable = true;
     cmd.target_permille = 950;
 
-    for (int i = 0; i < 5; i++) {
+    /* Valve is mechanically jammed while master jitters setpoint every tick. */
+    for (int i = 0; i < 8; i++) {
+        cmd.target_permille = 940 + (i * 2);
         sensors.timestamp_ms += ACTUATOR_TICK_MS;
         sensors.last_comm_rx_ms = sensors.timestamp_ms;
         actuator_fsm_step(&fsm, &cmd, &sensors, &out);
+        if (out.state == STATE_FAULT) {
+            break;
+        }
     }
 
     TEST_ASSERT_EQ_INT(STATE_FAULT, out.state);
@@ -479,9 +619,9 @@ static void test_fsm_fault_latch_blocks_reset_and_recovers(void)
     actuator_output_t out;
     advance_fsm_to_idle(&fsm, &sensors, &out);
 
-    /* Trigger overcurrent fault. */
+    /* Trigger hard overcurrent fault. */
     actuator_command_t cmd = make_idle_cmd();
-    sensors.motor_current_ma = 3000U;
+    sensors.motor_current_ma = 4900U;
     sensors.timestamp_ms += ACTUATOR_TICK_MS;
     sensors.last_comm_rx_ms = sensors.timestamp_ms;
     actuator_fsm_step(&fsm, &cmd, &sensors, &out);
@@ -525,7 +665,7 @@ static void test_fsm_safe_stop_priority(void)
     actuator_output_t out;
     advance_fsm_to_idle(&fsm, &sensors, &out);
 
-    /* Enter MOVING, then assert E-STOP + overcurrent simultaneously. */
+    /* Enter MOVING, then assert E-STOP + TIM1 BKIN + overcurrent simultaneously. */
     actuator_command_t cmd = make_idle_cmd();
     cmd.move_enable = true;
     cmd.target_permille = 900;
@@ -535,7 +675,8 @@ static void test_fsm_safe_stop_priority(void)
     TEST_ASSERT_EQ_INT(STATE_MOVING, out.state);
 
     sensors.estop_active = true;
-    sensors.motor_current_ma = 3500U;
+    sensors.hw_break_tripped = true;
+    sensors.motor_current_ma = 4800U;
     sensors.timestamp_ms += ACTUATOR_TICK_MS;
     sensors.last_comm_rx_ms = sensors.timestamp_ms;
     actuator_fsm_step(&fsm, &cmd, &sensors, &out);
@@ -543,6 +684,7 @@ static void test_fsm_safe_stop_priority(void)
     TEST_ASSERT_EQ_INT(STATE_SAFE_STOP, out.state);
     TEST_ASSERT_EQ_INT(0, out.motor_drive);
     TEST_ASSERT_TRUE(out.brake_engaged);
+    TEST_ASSERT_TRUE((out.latched_faults & FAULT_HW_BREAK) != 0U);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -893,7 +1035,7 @@ int main(void)
 {
     printf("=== STM32 Industrial Actuator Firmware Unit Tests ===\n");
 
-    /* PID tests (7) */
+    /* PID tests (8) */
     RUN_TEST(test_pid_init_validation);
     RUN_TEST(test_pid_proportional_response_and_sign);
     RUN_TEST(test_pid_output_clamping);
@@ -901,15 +1043,16 @@ int main(void)
     RUN_TEST(test_pid_deadband_zero_output);
     RUN_TEST(test_pid_derivative_on_measurement_no_setpoint_kick);
     RUN_TEST(test_pid_reset_clears_state);
+    RUN_TEST(test_pid_slew_limit_and_stiction_deadzone);
 
     /* FSM tests (9) */
     RUN_TEST(test_fsm_init_to_idle_transition);
-    RUN_TEST(test_fsm_move_to_holding_on_arrival);
-    RUN_TEST(test_fsm_calibration_cycle);
-    RUN_TEST(test_fsm_overcurrent_fault_forces_zero_drive);
+    RUN_TEST(test_fsm_move_to_holding_with_hysteresis);
+    RUN_TEST(test_fsm_endstop_calibration_inverted_wiring);
+    RUN_TEST(test_fsm_inrush_blanking_vs_i2t_and_hard_short);
     RUN_TEST(test_fsm_sensor_range_fault);
     RUN_TEST(test_fsm_comm_timeout_fault);
-    RUN_TEST(test_fsm_travel_timeout_fault);
+    RUN_TEST(test_fsm_stall_watchdog_immune_to_setpoint_jitter);
     RUN_TEST(test_fsm_fault_latch_blocks_reset_and_recovers);
     RUN_TEST(test_fsm_safe_stop_priority);
 
