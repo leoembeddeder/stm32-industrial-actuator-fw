@@ -9,9 +9,11 @@ static float test_abs_f(float x)
 }
 
 #include "actuator_fsm.h"
+#include "actuator_modbus_map.h"
 #include "actuator_types.h"
 #include "hal_stm32_port.h"
 #include "modbus_rtu.h"
+#include "nvm_store.h"
 #include "pid_controller.h"
 #include "ring_buffer.h"
 
@@ -944,8 +946,8 @@ static void test_modbus_unsupported_fc_exception_01(void)
     modbus_rtu_ctx_t ctx;
     TEST_ASSERT_TRUE(modbus_rtu_init(&ctx, 1U, holding, 2U, input, 2U));
 
-    /* FC 0x10 (Write Multiple Registers) is unsupported -> Exception 0x01. */
-    uint8_t req[8] = {0x01U, 0x10U, 0x00U, 0x00U, 0x00U, 0x01U, 0x00U, 0x00U};
+    /* FC 0x17 (Read/Write Multiple Registers) is unsupported -> Exception 0x01. */
+    uint8_t req[8] = {0x01U, 0x17U, 0x00U, 0x00U, 0x00U, 0x01U, 0x00U, 0x00U};
     build_req_with_crc(req, 6U);
 
     uint8_t resp[MODBUS_RTU_MAX_FRAME_LEN];
@@ -955,7 +957,7 @@ static void test_modbus_unsupported_fc_exception_01(void)
 
     TEST_ASSERT_EQ_INT(MODBUS_STATUS_EXCEPTION, st);
     TEST_ASSERT_EQ_U32(5U, resp_len);
-    TEST_ASSERT_EQ_U32(0x90U, resp[1]);
+    TEST_ASSERT_EQ_U32(0x97U, resp[1]);
     TEST_ASSERT_EQ_U32(MODBUS_EX_ILLEGAL_FUNCTION, resp[2]);
     TEST_ASSERT_TRUE(modbus_validate_crc(resp, resp_len));
 }
@@ -1028,6 +1030,331 @@ static void test_hal_stubs_behavior(void)
 }
 
 /* -------------------------------------------------------------------------- */
+/* Fieldbus, Concurrency, Tearing & NVM Invariant Tests                       */
+/* -------------------------------------------------------------------------- */
+
+static bool reject_gt_1000_on_reg0(uint16_t reg_addr, uint16_t value, void *ctx)
+{
+    (void)ctx;
+    if (reg_addr == 0U) {
+        return value <= 1000U;
+    }
+    if (reg_addr == 1U) {
+        return value <= 500U;
+    }
+    return true;
+}
+
+static void test_modbus_fc16_atomic_rollback_and_broadcast(void)
+{
+    uint16_t holding[4] = {10U, 20U, 30U, 40U};
+    uint16_t input[2]   = {0U, 0U};
+    modbus_rtu_ctx_t ctx;
+    TEST_ASSERT_TRUE(modbus_rtu_init(&ctx, 1U, holding, 4U, input, 2U));
+    ctx.write_validate = reject_gt_1000_on_reg0;
+
+    /* FC16 writing 2 regs: reg0=500 (valid), reg1=999 (invalid > 500).
+       Atomic two-pass validator must leave reg0 untouched at 10! */
+    uint8_t bad_req[13] = {
+        0x01U, 0x10U, 0x00U, 0x00U, 0x00U, 0x02U, 0x04U,
+        0x01U, 0xF4U, 0x03U, 0xE7U, 0x00U, 0x00U
+    };
+    build_req_with_crc(bad_req, 11U);
+
+    uint8_t resp[MODBUS_RTU_MAX_FRAME_LEN];
+    size_t resp_len = 0U;
+    modbus_status_t st = modbus_rtu_process_frame(&ctx, bad_req, sizeof(bad_req),
+                                                  resp, sizeof(resp), &resp_len);
+    TEST_ASSERT_EQ_INT(MODBUS_STATUS_EXCEPTION, st);
+    TEST_ASSERT_EQ_U32(MODBUS_EX_ILLEGAL_DATA_VALUE, resp[2]);
+    TEST_ASSERT_EQ_U32(10U, holding[0]);
+    TEST_ASSERT_EQ_U32(20U, holding[1]);
+
+    /* Valid broadcast FC16 (addr=0) commits both registers and emits 0 reply bytes. */
+    uint8_t bcast_req[13] = {
+        0x00U, 0x10U, 0x00U, 0x00U, 0x00U, 0x02U, 0x04U,
+        0x02U, 0x58U, 0x01U, 0x90U, 0x00U, 0x00U
+    };
+    build_req_with_crc(bcast_req, 11U);
+    resp_len = 99U;
+    st = modbus_rtu_process_frame(&ctx, bcast_req, sizeof(bcast_req),
+                                  resp, sizeof(resp), &resp_len);
+    TEST_ASSERT_EQ_INT(MODBUS_STATUS_OK, st);
+    TEST_ASSERT_EQ_U32(0U, resp_len);
+    TEST_ASSERT_EQ_U32(600U, holding[0]);
+    TEST_ASSERT_EQ_U32(400U, holding[1]);
+}
+
+static void test_modbus_rtu_t15_t35_framing_and_fuzz(void)
+{
+    uint16_t holding[4] = {0U, 0U, 0U, 0U};
+    uint16_t input[2]   = {0U, 0U};
+    modbus_rtu_ctx_t ctx;
+    TEST_ASSERT_TRUE(modbus_rtu_init(&ctx, 1U, holding, 4U, input, 2U));
+
+    modbus_rtu_rx_t rx;
+    modbus_rtu_rx_init(&rx, 19200U); /* T1.5 = 859 us, T3.5 = 2005 us */
+
+    uint8_t req[8] = {0x01U, 0x06U, 0x00U, 0x00U, 0x01U, 0x2CU, 0x00U, 0x00U};
+    build_req_with_crc(req, 6U);
+
+    /* Inject first 4 bytes normally, then pause 1200 us (> T1.5, < T3.5) -> frame must drop! */
+    uint32_t t = 10000U;
+    for (size_t i = 0U; i < 4U; i++) {
+        modbus_rtu_rx_feed_byte(&rx, req[i], t);
+        t += 500U;
+    }
+    t += 700U; /* total gap from byte 3 = 1200 us > 859 us */
+    for (size_t i = 4U; i < 8U; i++) {
+        modbus_rtu_rx_feed_byte(&rx, req[i], t);
+        t += 500U;
+    }
+    TEST_ASSERT_EQ_U32(1U, rx.diag.t15_errors);
+    TEST_ASSERT_FALSE(modbus_rtu_rx_poll_timeout(&rx, t + 3000U));
+    TEST_ASSERT_EQ_U32(0U, holding[0]);
+
+    /* Now feed a clean frame within T1.5 and wait T3.5 -> commits 300. */
+    uint8_t rb_mem[64];
+    ring_buffer_t rb;
+    TEST_ASSERT_TRUE(rb_init(&rb, rb_mem, sizeof(rb_mem)));
+    for (size_t i = 0U; i < 8U; i++) {
+        TEST_ASSERT_TRUE(rb_push(&rb, req[i]));
+    }
+    t += 10000U;
+    modbus_status_t st = MODBUS_STATUS_ERR_ARG;
+    TEST_ASSERT_FALSE(modbus_rtu_poll_ring(&ctx, &rx, &rb, t, &st));
+    TEST_ASSERT_TRUE(modbus_rtu_poll_ring(&ctx, &rx, &rb, t + rx.t35_us + 10U, &st));
+    TEST_ASSERT_EQ_INT(MODBUS_STATUS_OK, st);
+    TEST_ASSERT_EQ_U32(300U, holding[0]);
+
+    /* Deterministic fuzzing: 20,000 arbitrary byte streams must never crash or hang. */
+    uint32_t prng = 0x12345678U;
+    for (uint32_t iter = 0U; iter < 20000U; iter++) {
+        prng = (prng * 1664525U) + 1013904223U;
+        uint8_t b = (uint8_t)(prng >> 24);
+        t += (prng & 0xFFFU);
+        modbus_rtu_rx_feed_byte(&rx, b, t);
+        if (modbus_rtu_rx_poll_timeout(&rx, t + ((prng >> 12) & 0x1FFFU))) {
+            uint8_t resp[MODBUS_RTU_MAX_FRAME_LEN];
+            size_t rlen = 0U;
+            (void)modbus_rtu_process_frame(&ctx, rx.buf, rx.len, resp, sizeof(resp), &rlen);
+            modbus_rtu_rx_reset(&rx);
+        }
+    }
+}
+
+static void test_nonblocking_async_tx_and_de_re_concurrency(void)
+{
+    hal_stub_reset();
+
+    uint16_t holding[4] = {0x1111U, 0x2222U, 0U, 0U};
+    uint16_t input[2]   = {0U, 0U};
+    modbus_rtu_ctx_t ctx;
+    TEST_ASSERT_TRUE(modbus_rtu_init(&ctx, 1U, holding, 4U, input, 2U));
+    ctx.use_async_hal_tx = true;
+
+    modbus_rtu_rx_t rx;
+    modbus_rtu_rx_init(&rx, 115200U);
+
+    uint8_t req[8] = {0x01U, 0x03U, 0x00U, 0x00U, 0x00U, 0x02U, 0x00U, 0x00U};
+    build_req_with_crc(req, 6U);
+
+    uint8_t rx_mem[64];
+    ring_buffer_t rx_rb;
+    TEST_ASSERT_TRUE(rb_init(&rx_rb, rx_mem, sizeof(rx_mem)));
+    for (size_t i = 0U; i < sizeof(req); i++) {
+        TEST_ASSERT_TRUE(rb_push(&rx_rb, req[i]));
+    }
+
+    modbus_status_t st = MODBUS_STATUS_ERR_ARG;
+    TEST_ASSERT_FALSE(modbus_rtu_poll_ring(&ctx, &rx, &rx_rb, 1000U, &st));
+    TEST_ASSERT_TRUE(modbus_rtu_poll_ring(&ctx, &rx, &rx_rb, 3000U, &st));
+    TEST_ASSERT_EQ_INT(MODBUS_STATUS_OK, st);
+
+    /* Immediately after queuing TX reply, DE/RE MUST be HIGH and TX busy. */
+    TEST_ASSERT_TRUE(hal_uart_is_tx_busy());
+    TEST_ASSERT_TRUE(hal_stub_get_rs485_dir());
+
+    /* Drain 8 of 9 response bytes: DE/RE must STAY HIGH until final byte finishes! */
+    uint8_t wire_resp[16];
+    size_t n1 = hal_stub_tx_drain_step(wire_resp, 8U);
+    TEST_ASSERT_EQ_U32(8U, n1);
+    TEST_ASSERT_TRUE(hal_uart_is_tx_busy());
+    TEST_ASSERT_TRUE(hal_stub_get_rs485_dir());
+
+    /* Drain final byte (TC ISR): DE/RE must now drop to RX (false). */
+    size_t n2 = hal_stub_tx_drain_step(&wire_resp[8], 4U);
+    TEST_ASSERT_EQ_U32(1U, n2);
+    TEST_ASSERT_FALSE(hal_uart_is_tx_busy());
+    TEST_ASSERT_FALSE(hal_stub_get_rs485_dir());
+    TEST_ASSERT_TRUE(modbus_validate_crc(wire_resp, 9U));
+}
+
+static int s_lock_balance = 0;
+static int s_lock_calls = 0;
+
+static uint32_t tearing_spy_lock(void *user_ctx)
+{
+    (void)user_ctx;
+    s_lock_balance++;
+    s_lock_calls++;
+    return 0xA5U;
+}
+
+static void tearing_spy_unlock(uint32_t state, void *user_ctx)
+{
+    (void)user_ctx;
+    if (state == 0xA5U) {
+        s_lock_balance--;
+    }
+}
+
+static void test_register_tearing_and_state_gated_writes(void)
+{
+    hal_stub_reset();
+    actuator_fsm_t fsm;
+    actuator_fsm_config_t fcfg = make_default_fsm_cfg();
+    pid_config_t pcfg = make_default_pid_cfg();
+    TEST_ASSERT_TRUE(actuator_fsm_init(&fsm, &fcfg, &pcfg));
+
+    modbus_rtu_ctx_t mb_ctx;
+    mb_ctx.slave_addr = 1U;
+    modbus_rtu_rx_t mb_rx;
+    modbus_rtu_rx_init(&mb_rx, 19200U);
+
+    nvm_store_t nvm;
+    nvm_payload_t nvm_payload;
+    nvm_payload_set_defaults(&nvm_payload);
+    memset(&nvm, 0, sizeof(nvm));
+
+    actuator_modbus_map_t map;
+    TEST_ASSERT_TRUE(actuator_mb_map_init(&map, &fsm, &mb_ctx, &mb_rx, &nvm, &nvm_payload));
+
+    s_lock_balance = 0;
+    s_lock_calls = 0;
+    mb_ctx.lock_cb = tearing_spy_lock;
+    mb_ctx.unlock_cb = tearing_spy_unlock;
+
+    /* Verify split 32-bit telemetry coherence (active_faults, cycle_count, uptime_s). */
+    actuator_output_t out;
+    memset(&out, 0, sizeof(out));
+    out.state = STATE_FAULT;
+    out.position_permille = 432;
+    out.motor_drive = -750;
+    out.active_faults = 0x00010015U;
+    out.latched_faults = 0x00020015U;
+    out.brake_engaged = true;
+    fsm.cycle_count = 0x00030007U;
+
+    actuator_sensor_data_t sensors = make_nominal_sensors();
+    actuator_mb_publish_telemetry(&map, &out, &sensors, 0x00040009U, 42U, 3U);
+
+    uint8_t req[8] = {0x01U, 0x04U, 0x00U, 0x00U, 0x00U, 0x14U, 0x00U, 0x00U};
+    build_req_with_crc(req, 6U);
+    uint8_t resp[MODBUS_RTU_MAX_FRAME_LEN];
+    size_t resp_len = 0U;
+    TEST_ASSERT_EQ_INT(MODBUS_STATUS_OK,
+                       modbus_rtu_process_frame(&mb_ctx, req, sizeof(req),
+                                                resp, sizeof(resp), &resp_len));
+    TEST_ASSERT_EQ_INT(1, s_lock_calls);
+    TEST_ASSERT_EQ_INT(0, s_lock_balance);
+
+    /* Reconstruct split 32-bit active_faults (IR 9=LO, IR 10=HI) & uptime (IR 16=LO, IR 17=HI). */
+    uint16_t af_lo = (uint16_t)(((uint16_t)resp[3 + (9 * 2)] << 8) | resp[4 + (9 * 2)]);
+    uint16_t af_hi = (uint16_t)(((uint16_t)resp[3 + (10 * 2)] << 8) | resp[4 + (10 * 2)]);
+    uint32_t af = ((uint32_t)af_hi << 16) | af_lo;
+    TEST_ASSERT_EQ_U32(0x00010015U, af);
+
+    uint16_t up_lo = (uint16_t)(((uint16_t)resp[3 + (16 * 2)] << 8) | resp[4 + (16 * 2)]);
+    uint16_t up_hi = (uint16_t)(((uint16_t)resp[3 + (17 * 2)] << 8) | resp[4 + (17 * 2)]);
+    uint32_t up = ((uint32_t)up_hi << 16) | up_lo;
+    TEST_ASSERT_EQ_U32(0x00040009U, up);
+
+    /* State-gated config write: writing Kp (HR 2) while STATE_MOVING must return BUSY (0x06). */
+    fsm.state = STATE_MOVING;
+    uint8_t wr_kp[8] = {0x01U, 0x06U, 0x00U, 0x02U, 0x13U, 0x88U, 0x00U, 0x00U};
+    build_req_with_crc(wr_kp, 6U);
+    TEST_ASSERT_EQ_INT(MODBUS_STATUS_EXCEPTION,
+                       modbus_rtu_process_frame(&mb_ctx, wr_kp, sizeof(wr_kp),
+                                                resp, sizeof(resp), &resp_len));
+    TEST_ASSERT_EQ_U32(MODBUS_EX_SLAVE_DEVICE_BUSY, resp[2]);
+
+    /* Writing Kp while STATE_IDLE succeeds, and edge bits clear atomically on extract. */
+    fsm.state = STATE_IDLE;
+    TEST_ASSERT_EQ_INT(MODBUS_STATUS_OK,
+                       modbus_rtu_process_frame(&mb_ctx, wr_kp, sizeof(wr_kp),
+                                                resp, sizeof(resp), &resp_len));
+    TEST_ASSERT_EQ_INT(2, s_lock_calls);
+    TEST_ASSERT_EQ_INT(0, s_lock_balance);
+
+    map.holding_regs[MB_HR_CTRL_WORD] = MB_CTRL_MOVE_ENABLE | MB_CTRL_CALIBRATE_REQ | MB_CTRL_NVM_SAVE;
+    actuator_command_t cmd;
+    bool nvm_req = false;
+    bool bb_clr = false;
+    actuator_mb_extract_command(&map, &cmd, &nvm_req, &bb_clr);
+    TEST_ASSERT_TRUE(cmd.move_enable);
+    TEST_ASSERT_TRUE(cmd.calibrate_req);
+    TEST_ASSERT_TRUE(nvm_req);
+    TEST_ASSERT_EQ_U32(MB_CTRL_MOVE_ENABLE, map.holding_regs[MB_HR_CTRL_WORD]);
+    TEST_ASSERT_TRUE(test_abs_f(fsm.pid.cfg.kp - 5.0f) < 0.01f);
+}
+
+static void test_nvm_dual_bank_torn_write_recovery_and_blackbox(void)
+{
+    hal_stub_reset();
+    hal_stub_flash_reset_all();
+
+    nvm_store_t store;
+    nvm_payload_t p;
+
+    /* Cold boot on blank Flash loads defaults. */
+    TEST_ASSERT_EQ_INT(NVM_LOAD_DEFAULTS, nvm_load(&store, &p));
+    TEST_ASSERT_FALSE(store.has_valid_bank);
+
+    /* Save gen 1 (Bank 0) and gen 2 (Bank 1). */
+    p.slave_addr = 7U;
+    p.cal.min_mv = 410U;
+    p.cal.max_mv = 2910U;
+    p.cal.valid = true;
+    nvm_blackbox_entry_t ev = {1234U, FAULT_TRAVEL_TIMEOUT, STATE_MOVING, 512U, 900U, 2200U};
+    nvm_blackbox_push(&p, &ev);
+    TEST_ASSERT_TRUE(nvm_save(&store, &p));
+    TEST_ASSERT_EQ_U32(0U, store.active_bank);
+
+    p.slave_addr = 12U;
+    p.pid.kp = 4.25f;
+    TEST_ASSERT_TRUE(nvm_save(&store, &p));
+    TEST_ASSERT_EQ_U32(1U, store.active_bank);
+    TEST_ASSERT_EQ_U32(2U, store.seq_num);
+
+    /* Simulate sudden power loss mid-write of gen 3 (Bank 0) right before commit_marker! */
+    p.slave_addr = 99U;
+    hal_stub_flash_fail_after_bytes(64);
+    TEST_ASSERT_FALSE(nvm_save(&store, &p));
+    hal_stub_flash_fail_after_bytes(-1);
+
+    /* Reboot: must detect torn Bank 0 and recover intact Bank 1 (gen 2, slave_addr=12). */
+    nvm_store_t reboot_store;
+    nvm_payload_t reboot_p;
+    nvm_load_status_t lst = nvm_load(&reboot_store, &reboot_p);
+    TEST_ASSERT_EQ_INT(NVM_LOAD_RECOVERED_ONE_BANK, lst);
+    TEST_ASSERT_TRUE(reboot_store.has_valid_bank);
+    TEST_ASSERT_EQ_U32(1U, reboot_store.active_bank);
+    TEST_ASSERT_EQ_U32(2U, reboot_store.seq_num);
+    TEST_ASSERT_EQ_U32(12U, reboot_p.slave_addr);
+    TEST_ASSERT_TRUE(test_abs_f(reboot_p.pid.kp - 4.25f) < 0.001f);
+    TEST_ASSERT_EQ_U32(1U, reboot_p.blackbox_count);
+    TEST_ASSERT_EQ_U32(FAULT_TRAVEL_TIMEOUT, reboot_p.blackbox[0].fault_mask);
+
+    /* Circular blackbox overwrite test (> 8 entries). */
+    for (uint32_t i = 0U; i < 12U; i++) {
+        nvm_blackbox_entry_t e2 = {2000U + i, FAULT_OVERCURRENT, STATE_MOVING, 100U, 800U, 3000U};
+        nvm_blackbox_push(&reboot_p, &e2);
+    }
+    TEST_ASSERT_EQ_U32(NVM_BLACKBOX_CAP, reboot_p.blackbox_count);
+}
+
+/* -------------------------------------------------------------------------- */
 /* Test Runner Entry Point                                                    */
 /* -------------------------------------------------------------------------- */
 
@@ -1075,6 +1402,13 @@ int main(void)
 
     /* HAL stub test (1) */
     RUN_TEST(test_hal_stubs_behavior);
+
+    /* Fieldbus, Concurrency, Tearing & NVM Invariants (5) */
+    RUN_TEST(test_modbus_fc16_atomic_rollback_and_broadcast);
+    RUN_TEST(test_modbus_rtu_t15_t35_framing_and_fuzz);
+    RUN_TEST(test_nonblocking_async_tx_and_de_re_concurrency);
+    RUN_TEST(test_register_tearing_and_state_gated_writes);
+    RUN_TEST(test_nvm_dual_bank_torn_write_recovery_and_blackbox);
 
     printf("\nSummary: %d/%d tests passed (%d failed)\n",
            s_tests_run - s_tests_failed, s_tests_run, s_tests_failed);
