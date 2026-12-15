@@ -32,6 +32,9 @@ LDFLAGS  := -T $(LDSCRIPT) -nostartfiles --specs=nano.specs --specs=nosys.specs 
 TEST_SRC := tests/test_runner.c
 TEST_BIN := test_runner
 
+SIM_SRCS := sim/valve_plant.c sim/sil_runner.c
+SIM_BIN  := sil_runner
+
 ARM_DIR  := build/arm
 ARM_SRCS := $(FW_CORE_SRCS) $(TARGET_SRCS)
 ARM_OBJS := $(patsubst %.c,$(ARM_DIR)/%.o,$(ARM_SRCS))
@@ -39,7 +42,7 @@ ARM_ELF  := $(ARM_DIR)/actuator_fw.elf
 ARM_BIN  := $(ARM_DIR)/actuator_fw.bin
 ARM_HEX  := $(ARM_DIR)/actuator_fw.hex
 
-.PHONY: all test sanitize analyze arm stack-report clean
+.PHONY: all test sanitize analyze sil arm stack-report clean
 
 all: test
 
@@ -56,6 +59,11 @@ analyze: $(FW_CORE_SRCS) $(TARGET_SRCS)
 	for f in $(FW_CORE_SRCS); do \
 		$(CC) $(ANFLAGS) -c $$f -o build/analyze/$$(basename $$f .c).o; \
 	done
+
+sil: $(FW_CORE_SRCS) $(SIM_SRCS)
+	$(CC) $(SANFLAGS) -Isim $(FW_CORE_SRCS) $(SIM_SRCS) -lm -o $(SIM_BIN)
+	./$(SIM_BIN)
+	python3 tools/sil_regression.py --sil-bin ./$(SIM_BIN) --self-test
 
 arm: $(ARM_BIN) $(ARM_HEX)
 	$(ARM_SIZE) --format=berkeley $(ARM_ELF)

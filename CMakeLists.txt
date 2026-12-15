@@ -42,3 +42,18 @@ target_compile_options(test_runner PRIVATE
 )
 
 add_test(NAME actuator_unit_tests COMMAND test_runner)
+
+add_executable(sil_runner
+    sim/valve_plant.c
+    sim/sil_runner.c
+)
+target_include_directories(sil_runner PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/sim
+)
+target_link_libraries(sil_runner PRIVATE actuator_fw)
+target_compile_options(sil_runner PRIVATE
+    -Wall
+    -Wextra
+    -Werror
+)
+add_test(NAME actuator_sil_physics COMMAND sil_runner)

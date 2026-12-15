@@ -21,8 +21,8 @@ static actuator_fsm_config_t build_fsm_cfg_from_nvm(const nvm_payload_t *p)
     cfg.reengage_tolerance          = 16;
     cfg.settle_confirm_ms           = 40U;
     cfg.init_settle_ms              = 50U;
-    cfg.cal_drive                   = 320;
-    cfg.cal_stall_current_ma        = (uint16_t)(p->rated_current_ma + 300U);
+    cfg.cal_drive                   = 400;
+    cfg.cal_stall_current_ma        = (uint16_t)(p->rated_current_ma + 250U);
     cfg.cal_still_mv                = 10U;
     cfg.cal_stall_confirm_ms        = 150U;
     cfg.cal_timeout_ms              = 15000U;

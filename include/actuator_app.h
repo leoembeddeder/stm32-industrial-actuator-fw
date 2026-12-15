@@ -15,9 +15,9 @@ extern "C" {
 #endif
 
 /**
- * @brief Current sense scaling: 500 mV/A -> 2 mA per mV (0..3300 mV = 0..6600 mA).
+ * @brief Current sense scaling: 333.3 mV/A -> 3 mA per mV (0..3300 mV = 0..9900 mA).
  */
-#define ACTUATOR_CURR_MA_PER_MV 2U
+#define ACTUATOR_CURR_MA_PER_MV 3U
 
 #define ACTUATOR_APP_RX_RB_CAP  512U
 

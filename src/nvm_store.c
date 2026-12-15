@@ -75,9 +75,9 @@ void nvm_payload_set_defaults(nvm_payload_t *payload)
     payload->cal.inverted = false;
 
     payload->rated_current_ma = 1500U;
-    payload->hard_current_ma  = 4500U;
+    payload->hard_current_ma  = 6500U;
     payload->comm_timeout_ms  = 2000U;
-    payload->travel_timeout_ms = 4000U;
+    payload->travel_timeout_ms = 2500U;
     payload->cycle_count = 0U;
 }
 
