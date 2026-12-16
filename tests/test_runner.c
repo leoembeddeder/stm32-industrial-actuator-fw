@@ -1304,6 +1304,7 @@ static void test_nvm_dual_bank_torn_write_recovery_and_blackbox(void)
 {
     hal_stub_reset();
     hal_stub_flash_reset_all();
+    hal_stub_flash_set_bank_count(2U);
 
     nvm_store_t store;
     nvm_payload_t p;
@@ -1311,6 +1312,7 @@ static void test_nvm_dual_bank_torn_write_recovery_and_blackbox(void)
     /* Cold boot on blank Flash loads defaults. */
     TEST_ASSERT_EQ_INT(NVM_LOAD_DEFAULTS, nvm_load(&store, &p));
     TEST_ASSERT_FALSE(store.has_valid_bank);
+    TEST_ASSERT_EQ_U32(2U, store.bank_count);
 
     /* Save gen 1 (Bank 0) and gen 2 (Bank 1). */
     p.slave_addr = 7U;
@@ -1353,6 +1355,208 @@ static void test_nvm_dual_bank_torn_write_recovery_and_blackbox(void)
         nvm_blackbox_push(&reboot_p, &e2);
     }
     TEST_ASSERT_EQ_U32(NVM_BLACKBOX_CAP, reboot_p.blackbox_count);
+}
+
+static void test_nvm_multi_bank_wear_leveling_3_and_10_pages(void)
+{
+    const uint8_t configs[3] = {3U, 10U, 16U};
+
+    for (size_t c = 0U; c < sizeof(configs); c++) {
+        uint8_t n_banks = configs[c];
+        hal_stub_reset();
+        hal_stub_flash_reset_all();
+        hal_stub_flash_set_bank_count(n_banks);
+
+        nvm_store_t store;
+        nvm_payload_t p;
+        TEST_ASSERT_EQ_INT(NVM_LOAD_DEFAULTS, nvm_load(&store, &p));
+        TEST_ASSERT_EQ_U32(n_banks, store.bank_count);
+        TEST_ASSERT_FALSE(store.has_valid_bank);
+
+        /* Partial fill (< N saves): remaining banks are still erased -> NVM_LOAD_OK. */
+        p.slave_addr = 3U;
+        TEST_ASSERT_TRUE(nvm_save(&store, &p));
+        p.slave_addr = 4U;
+        TEST_ASSERT_TRUE(nvm_save(&store, &p));
+        TEST_ASSERT_EQ_U32(1U, store.active_bank);
+
+        nvm_store_t partial_boot;
+        nvm_payload_t partial_p;
+        TEST_ASSERT_EQ_INT(NVM_LOAD_OK, nvm_load(&partial_boot, &partial_p));
+        TEST_ASSERT_EQ_U32(1U, partial_boot.active_bank);
+        TEST_ASSERT_EQ_U32(2U, partial_boot.seq_num);
+        TEST_ASSERT_EQ_U32(4U, partial_p.slave_addr);
+
+        /* Complete 10 full rotations across all N banks and verify uniform wear. */
+        uint32_t total_saves = (uint32_t)n_banks * 10U;
+        for (uint32_t s = 3U; s <= total_saves; s++) {
+            p.slave_addr = (uint8_t)(1U + (s % 240U));
+            p.cycle_count = s * 5U;
+            p.pid.kp = 1.5f + (float)(s % 10U) * 0.25f;
+            TEST_ASSERT_TRUE(nvm_save(&store, &p));
+            TEST_ASSERT_EQ_U32((s - 1U) % n_banks, store.active_bank);
+            TEST_ASSERT_EQ_U32(s, store.seq_num);
+        }
+
+        for (uint8_t b = 0U; b < n_banks; b++) {
+            TEST_ASSERT_EQ_U32(10U, hal_stub_flash_get_erase_count(b));
+        }
+
+        nvm_store_t full_boot;
+        nvm_payload_t full_p;
+        TEST_ASSERT_EQ_INT(NVM_LOAD_OK, nvm_load(&full_boot, &full_p));
+        TEST_ASSERT_TRUE(full_boot.has_valid_bank);
+        TEST_ASSERT_EQ_U32((total_saves - 1U) % n_banks, full_boot.active_bank);
+        TEST_ASSERT_EQ_U32(total_saves, full_boot.seq_num);
+        TEST_ASSERT_EQ_U32(total_saves * 5U, full_p.cycle_count);
+    }
+}
+
+static void test_nvm_multi_bank_torn_write_and_ecc_quadword(void)
+{
+    /* Emulate 10 x 4 KB pages with 16-byte quad-word ECC write-once Flash (e.g. STM32U385). */
+    hal_stub_reset();
+    hal_stub_flash_reset_all();
+    hal_stub_flash_set_bank_count(10U);
+    hal_stub_flash_set_prog_align(16U);
+
+    nvm_store_t store;
+    nvm_payload_t p;
+    TEST_ASSERT_EQ_INT(NVM_LOAD_DEFAULTS, nvm_load(&store, &p));
+
+    /* Write 15 generations: wraps around 10-page ring and stops at Bank 4 (seq=15). */
+    for (uint32_t s = 1U; s <= 15U; s++) {
+        p.slave_addr = (uint8_t)(10U + s);
+        p.cycle_count = 1000U + s;
+        TEST_ASSERT_TRUE(nvm_save(&store, &p));
+    }
+    TEST_ASSERT_EQ_U32(4U, store.active_bank);
+    TEST_ASSERT_EQ_U32(15U, store.seq_num);
+
+    /* Fault-inject torn writes across body, commit_pad, and commit_marker bytes targeting Bank 5. */
+    const int32_t cut_points[6] = {1, 64, 224, 228, 238, 239};
+    for (size_t k = 0U; k < 6U; k++) {
+        p.slave_addr = 200U;
+        p.cycle_count = 9999U;
+        hal_stub_flash_fail_after_bytes(cut_points[k]);
+        TEST_ASSERT_FALSE(nvm_save(&store, &p));
+        hal_stub_flash_fail_after_bytes(-1);
+
+        nvm_store_t reboot_store;
+        nvm_payload_t reboot_p;
+        TEST_ASSERT_EQ_INT(NVM_LOAD_RECOVERED_ONE_BANK, nvm_load(&reboot_store, &reboot_p));
+        TEST_ASSERT_TRUE(reboot_store.has_valid_bank);
+        TEST_ASSERT_EQ_U32(4U, reboot_store.active_bank);
+        TEST_ASSERT_EQ_U32(15U, reboot_store.seq_num);
+        TEST_ASSERT_EQ_U32(25U, reboot_p.slave_addr);
+        TEST_ASSERT_EQ_U32(1015U, reboot_p.cycle_count);
+        store = reboot_store;
+    }
+
+    /* Next clean save erases torn Bank 5, programs seq=16, and self-heals the ring. */
+    p.slave_addr = 42U;
+    p.cycle_count = 1016U;
+    TEST_ASSERT_TRUE(nvm_save(&store, &p));
+    TEST_ASSERT_EQ_U32(5U, store.active_bank);
+    TEST_ASSERT_EQ_U32(16U, store.seq_num);
+
+    nvm_store_t healed_boot;
+    nvm_payload_t healed_p;
+    TEST_ASSERT_EQ_INT(NVM_LOAD_OK, nvm_load(&healed_boot, &healed_p));
+    TEST_ASSERT_EQ_U32(5U, healed_boot.active_bank);
+    TEST_ASSERT_EQ_U32(16U, healed_boot.seq_num);
+    TEST_ASSERT_EQ_U32(42U, healed_p.slave_addr);
+
+    /* Verify ECC line write-once enforcement (even for 0xFF data) & unaligned rejection. */
+    uint8_t ff_line[16];
+    memset(ff_line, 0xFF, sizeof(ff_line));
+    TEST_ASSERT_TRUE(hal_flash_erase_bank(9U));
+    TEST_ASSERT_FALSE(hal_flash_program(9U, 4U, ff_line, 16U));  /* unaligned offset */
+    TEST_ASSERT_FALSE(hal_flash_program(9U, 0U, ff_line, 8U));   /* unaligned length for 16B ECC */
+    TEST_ASSERT_TRUE(hal_flash_program(9U, 0U, ff_line, 16U));   /* first program succeeds */
+    TEST_ASSERT_FALSE(hal_flash_program(9U, 0U, ff_line, 16U));  /* second write to same ECC line fails */
+
+    /* Verify 64-bit (8-byte) double-word ECC Flash compatibility as well. */
+    hal_stub_flash_set_prog_align(8U);
+    TEST_ASSERT_TRUE(hal_flash_erase_bank(9U));
+    p.slave_addr = 43U;
+    TEST_ASSERT_TRUE(nvm_save(&healed_boot, &p));
+    TEST_ASSERT_EQ_U32(6U, healed_boot.active_bank);
+    TEST_ASSERT_EQ_U32(17U, healed_boot.seq_num);
+}
+
+static void test_nvm_multi_bank_seq_wrap_bad_sector_and_guards(void)
+{
+    /* 1. Sequence number wrap-around across UINT32_MAX -> 1 (skipping 0) in 10-bank ring. */
+    hal_stub_reset();
+    hal_stub_flash_reset_all();
+    hal_stub_flash_set_bank_count(10U);
+
+    nvm_store_t store;
+    nvm_payload_t p;
+    TEST_ASSERT_EQ_INT(NVM_LOAD_DEFAULTS, nvm_load(&store, &p));
+
+    store.seq_num = 0xFFFFFFF8U;
+    for (uint32_t i = 0U; i < 12U; i++) {
+        p.slave_addr = (uint8_t)(20U + i);
+        p.cycle_count = 500U + i;
+        TEST_ASSERT_TRUE(nvm_save(&store, &p));
+    }
+    /* Last seq was 5 (after 0xFFFFFFFF -> 1 -> 2 -> 3 -> 4 -> 5) on Bank 1. */
+    TEST_ASSERT_EQ_U32(1U, store.active_bank);
+    TEST_ASSERT_EQ_U32(5U, store.seq_num);
+
+    nvm_store_t wrap_boot;
+    nvm_payload_t wrap_p;
+    TEST_ASSERT_EQ_INT(NVM_LOAD_OK, nvm_load(&wrap_boot, &wrap_p));
+    TEST_ASSERT_EQ_U32(1U, wrap_boot.active_bank);
+    TEST_ASSERT_EQ_U32(5U, wrap_boot.seq_num);
+    TEST_ASSERT_EQ_U32(31U, wrap_p.slave_addr);
+
+    /* 2. Dead/locked sector skip in N >= 3 ring without touching active_bank. */
+    hal_stub_flash_fail_erase_on_bank(2); /* Next target after Bank 1 is Bank 2 -> fails erase */
+    p.slave_addr = 77U;
+    TEST_ASSERT_TRUE(nvm_save(&wrap_boot, &p));
+    TEST_ASSERT_EQ_U32(3U, wrap_boot.active_bank); /* Skipped Bank 2, landed on Bank 3 */
+    TEST_ASSERT_EQ_U32(6U, wrap_boot.seq_num);
+    hal_stub_flash_fail_erase_on_bank(-1);
+
+    /* 3. Invalid payload & incompatible Flash alignment rejection BEFORE erasing any Flash bank. */
+    uint32_t erases_before = hal_stub_flash_get_erase_count(4U);
+    nvm_payload_t bad_p = p;
+    bad_p.slave_addr = 0U;
+    TEST_ASSERT_FALSE(nvm_save(&wrap_boot, &bad_p));
+    bad_p = p;
+    bad_p.pid.kp = 0.0f / 0.0f;
+    TEST_ASSERT_FALSE(nvm_save(&wrap_boot, &bad_p));
+    bad_p = p;
+    bad_p.cal.valid = true;
+    bad_p.cal.min_mv = 1500U;
+    bad_p.cal.max_mv = 1500U;
+    TEST_ASSERT_FALSE(nvm_save(&wrap_boot, &bad_p));
+    hal_stub_flash_set_prog_align(32U);
+    TEST_ASSERT_FALSE(nvm_save(&wrap_boot, &p));
+    hal_stub_flash_set_prog_align(1U);
+    TEST_ASSERT_EQ_U32(erases_before, hal_stub_flash_get_erase_count(4U));
+
+    /* 4. Cold-boot dead Bank 0 skip when has_valid_bank == false. */
+    hal_stub_flash_reset_all();
+    hal_stub_flash_set_bank_count(3U);
+    nvm_store_t cold_store;
+    nvm_payload_t cold_p;
+    TEST_ASSERT_EQ_INT(NVM_LOAD_DEFAULTS, nvm_load(&cold_store, &cold_p));
+    hal_stub_flash_fail_erase_on_bank(0);
+    TEST_ASSERT_TRUE(nvm_save(&cold_store, &cold_p));
+    TEST_ASSERT_EQ_U32(1U, cold_store.active_bank);
+    hal_stub_flash_fail_erase_on_bank(-1);
+
+    /* 5. Refuse unsafe bank_count < 2 (cannot preserve backup across erase). */
+    hal_stub_flash_set_bank_count(1U);
+    TEST_ASSERT_FALSE(nvm_save(&wrap_boot, &p));
+
+    hal_stub_flash_set_bank_count(0U);
+    TEST_ASSERT_EQ_INT(NVM_LOAD_DEFAULTS, nvm_load(&wrap_boot, &wrap_p));
+    TEST_ASSERT_FALSE(nvm_save(&wrap_boot, &p));
 }
 
 static void test_actuator_app_e2e_hw_break_blackbox_and_reboot(void)
@@ -1481,12 +1685,15 @@ int main(void)
     /* HAL stub test (1) */
     RUN_TEST(test_hal_stubs_behavior);
 
-    /* Fieldbus, Concurrency, Tearing & NVM Invariants (5) */
+    /* Fieldbus, Concurrency, Tearing & NVM Invariants (9) */
     RUN_TEST(test_modbus_fc16_atomic_rollback_and_broadcast);
     RUN_TEST(test_modbus_rtu_t15_t35_framing_and_fuzz);
     RUN_TEST(test_nonblocking_async_tx_and_de_re_concurrency);
     RUN_TEST(test_register_tearing_and_state_gated_writes);
     RUN_TEST(test_nvm_dual_bank_torn_write_recovery_and_blackbox);
+    RUN_TEST(test_nvm_multi_bank_wear_leveling_3_and_10_pages);
+    RUN_TEST(test_nvm_multi_bank_torn_write_and_ecc_quadword);
+    RUN_TEST(test_nvm_multi_bank_seq_wrap_bad_sector_and_guards);
     RUN_TEST(test_actuator_app_e2e_hw_break_blackbox_and_reboot);
 
     printf("\nSummary: %d/%d tests passed (%d failed)\n",

@@ -529,10 +529,37 @@ void hal_irq_restore(uint32_t state)
                    : "memory");
 }
 
+_Static_assert(HAL_NVM_BANK_COUNT == 2U,
+               "STM32F407VG linker script only reserves Sectors 10 & 11 (2 NVM banks)");
+
+#define FLASH_SR_CLEAR_MASK 0xF3U /* EOP | OPERR | WRPERR | PGAERR | PGPERR | PGSERR */
+#define FLASH_SR_ERR_MASK   0xF2U /* OPERR | WRPERR | PGAERR | PGPERR | PGSERR */
+#define FLASH_ACR_DCEN      (1U << 10)
+#define FLASH_ACR_DCRST     (1U << 12)
+
 static void flash_wait_busy(void)
 {
     while ((FLASH_SR & FLASH_SR_BSY) != 0U) {
     }
+}
+
+static void flash_flush_dcache(void)
+{
+    /* Reset STM32F4 ART Data Cache after erase/program so subsequent Flash
+       reads (e.g. nvm_save readback verification) never observe stale lines. */
+    uint32_t acr = FLASH_ACR;
+    bool dcen = ((acr & FLASH_ACR_DCEN) != 0U);
+    if (dcen) {
+        FLASH_ACR = acr & ~FLASH_ACR_DCEN;
+    }
+    FLASH_ACR |= FLASH_ACR_DCRST;
+    FLASH_ACR &= ~FLASH_ACR_DCRST;
+    if (dcen) {
+        FLASH_ACR |= FLASH_ACR_DCEN;
+    }
+    __asm volatile("dsb\n"
+                   "isb\n"
+                   ::: "memory");
 }
 
 static void flash_unlock(void)
@@ -546,6 +573,16 @@ static void flash_unlock(void)
 static void flash_lock(void)
 {
     FLASH_CR |= FLASH_CR_LOCK;
+}
+
+uint8_t hal_flash_bank_count(void)
+{
+    return (uint8_t)HAL_NVM_BANK_COUNT;
+}
+
+size_t hal_flash_prog_align(void)
+{
+    return 1U;
 }
 
 bool hal_flash_read(uint8_t bank, uint32_t offset, void *dst, size_t len)
@@ -564,17 +601,22 @@ bool hal_flash_erase_bank(uint8_t bank)
     if (bank >= HAL_NVM_BANK_COUNT) {
         return false;
     }
+    hal_iwdg_kick();
     uint32_t irq = hal_irq_save();
     flash_wait_busy();
     flash_unlock();
-    FLASH_CR &= ~(0xFU << 3);
+    FLASH_SR = FLASH_SR_CLEAR_MASK;
+    FLASH_CR &= ~(FLASH_CR_PG | FLASH_CR_SER | (0xFU << 3));
     FLASH_CR |= FLASH_CR_SER | (s_flash_bank_sector[bank] << 3);
     FLASH_CR |= FLASH_CR_STRT;
+    __asm volatile("dsb" ::: "memory");
     flash_wait_busy();
+    bool ok = ((FLASH_SR & FLASH_SR_ERR_MASK) == 0U);
     FLASH_CR &= ~(FLASH_CR_SER | (0xFU << 3));
     flash_lock();
+    flash_flush_dcache();
     hal_irq_restore(irq);
-    return true;
+    return ok;
 }
 
 bool hal_flash_program(uint8_t bank, uint32_t offset, const void *src, size_t len)
@@ -583,24 +625,34 @@ bool hal_flash_program(uint8_t bank, uint32_t offset, const void *src, size_t le
         (offset > HAL_NVM_BANK_SIZE) || (len > (HAL_NVM_BANK_SIZE - offset))) {
         return false;
     }
+    if (len == 0U) {
+        return true;
+    }
     const uint8_t *in = (const uint8_t *)src;
     uint32_t base = s_flash_bank_addr[bank] + offset;
 
     uint32_t irq = hal_irq_save();
     flash_wait_busy();
     flash_unlock();
-    FLASH_CR &= ~(3U << 8); /* PSIZE = x8 byte programming */
+    FLASH_SR = FLASH_SR_CLEAR_MASK;
+    FLASH_CR &= ~(FLASH_CR_SER | (3U << 8)); /* PSIZE = x8 byte programming */
     FLASH_CR |= FLASH_CR_PG;
 
     for (size_t i = 0U; i < len; i++) {
         REG8(base + (uint32_t)i) = in[i];
+        __asm volatile("dsb" ::: "memory");
         flash_wait_busy();
+        if ((FLASH_SR & FLASH_SR_ERR_MASK) != 0U) {
+            break;
+        }
     }
 
+    bool ok = ((FLASH_SR & FLASH_SR_ERR_MASK) == 0U);
     FLASH_CR &= ~FLASH_CR_PG;
     flash_lock();
+    flash_flush_dcache();
     hal_irq_restore(irq);
-    return true;
+    return ok;
 }
 
 #else
@@ -631,7 +683,17 @@ static ring_buffer_t s_stub_tx_rb;
 static bool          s_stub_rbs_init = false;
 static bool          s_stub_tx_busy = false;
 
-static uint8_t  s_stub_flash[HAL_NVM_BANK_COUNT][HAL_NVM_BANK_SIZE];
+_Static_assert(HAL_NVM_BANK_COUNT <= 255U,
+               "HAL_NVM_BANK_COUNT must fit in uint8_t");
+_Static_assert(HAL_NVM_MAX_BANKS <= 255U,
+               "HAL_NVM_MAX_BANKS must fit in uint8_t");
+
+static uint8_t  s_stub_flash[HAL_NVM_MAX_BANKS][HAL_NVM_BANK_SIZE];
+static bool     s_stub_flash_byte_written[HAL_NVM_MAX_BANKS][HAL_NVM_BANK_SIZE];
+static uint32_t s_stub_flash_erase_counts[HAL_NVM_MAX_BANKS];
+static uint8_t  s_stub_flash_bank_count = (uint8_t)HAL_NVM_BANK_COUNT;
+static size_t   s_stub_flash_prog_align = 1U;
+static int32_t  s_stub_flash_fail_erase_bank = -1;
 static bool     s_stub_flash_init = false;
 static int32_t  s_stub_flash_fail_limit = -1;
 static int32_t  s_stub_flash_written_since_arm = 0;
@@ -645,6 +707,8 @@ static void ensure_stub_init(void)
     }
     if (!s_stub_flash_init) {
         (void)memset(s_stub_flash, 0xFF, sizeof(s_stub_flash));
+        (void)memset(s_stub_flash_byte_written, 0, sizeof(s_stub_flash_byte_written));
+        (void)memset(s_stub_flash_erase_counts, 0, sizeof(s_stub_flash_erase_counts));
         s_stub_flash_init = true;
     }
 }
@@ -784,10 +848,20 @@ void hal_irq_restore(uint32_t state)
     (void)state;
 }
 
+uint8_t hal_flash_bank_count(void)
+{
+    return s_stub_flash_bank_count;
+}
+
+size_t hal_flash_prog_align(void)
+{
+    return s_stub_flash_prog_align;
+}
+
 bool hal_flash_read(uint8_t bank, uint32_t offset, void *dst, size_t len)
 {
     ensure_stub_init();
-    if ((bank >= HAL_NVM_BANK_COUNT) || (dst == NULL) ||
+    if ((bank >= s_stub_flash_bank_count) || (dst == NULL) ||
         (offset > HAL_NVM_BANK_SIZE) || (len > (HAL_NVM_BANK_SIZE - offset))) {
         return false;
     }
@@ -798,19 +872,42 @@ bool hal_flash_read(uint8_t bank, uint32_t offset, void *dst, size_t len)
 bool hal_flash_erase_bank(uint8_t bank)
 {
     ensure_stub_init();
-    if (bank >= HAL_NVM_BANK_COUNT) {
+    if (bank >= s_stub_flash_bank_count) {
         return false;
     }
+    if ((s_stub_flash_fail_erase_bank >= 0) &&
+        ((int32_t)bank == s_stub_flash_fail_erase_bank)) {
+        return false;
+    }
+    s_stub_flash_erase_counts[bank]++;
     (void)memset(s_stub_flash[bank], 0xFF, HAL_NVM_BANK_SIZE);
+    (void)memset(s_stub_flash_byte_written[bank], 0, HAL_NVM_BANK_SIZE);
     return true;
 }
 
 bool hal_flash_program(uint8_t bank, uint32_t offset, const void *src, size_t len)
 {
     ensure_stub_init();
-    if ((bank >= HAL_NVM_BANK_COUNT) || (src == NULL) ||
+    if ((bank >= s_stub_flash_bank_count) || (src == NULL) ||
         (offset > HAL_NVM_BANK_SIZE) || (len > (HAL_NVM_BANK_SIZE - offset))) {
         return false;
+    }
+    if (len == 0U) {
+        return true;
+    }
+    if (s_stub_flash_prog_align > 1U) {
+        if (((offset % s_stub_flash_prog_align) != 0U) ||
+            ((len % s_stub_flash_prog_align) != 0U)) {
+            return false;
+        }
+        /* Emulate 64/128-bit ECC Flash restriction: each aligned line can be
+           programmed only once between sector/page erases (even if 0xFF). */
+        for (size_t i = 0U; i < len; i++) {
+            if ((s_stub_flash[bank][offset + i] != 0xFFU) ||
+                s_stub_flash_byte_written[bank][offset + i]) {
+                return false;
+            }
+        }
     }
     const uint8_t *in = (const uint8_t *)src;
     for (size_t i = 0U; i < len; i++) {
@@ -820,6 +917,7 @@ bool hal_flash_program(uint8_t bank, uint32_t offset, const void *src, size_t le
         }
         /* NOR Flash physical behavior: programming can only clear 1 bits to 0. */
         s_stub_flash[bank][offset + i] &= in[i];
+        s_stub_flash_byte_written[bank][offset + i] = true;
         s_stub_flash_written_since_arm++;
     }
     return true;
@@ -953,6 +1051,9 @@ void hal_stub_flash_reset_all(void)
     s_stub_flash_init = false;
     s_stub_flash_fail_limit = -1;
     s_stub_flash_written_since_arm = 0;
+    s_stub_flash_bank_count = (uint8_t)HAL_NVM_BANK_COUNT;
+    s_stub_flash_prog_align = 1U;
+    s_stub_flash_fail_erase_bank = -1;
     ensure_stub_init();
 }
 
@@ -960,6 +1061,31 @@ void hal_stub_flash_fail_after_bytes(int32_t byte_limit)
 {
     s_stub_flash_fail_limit = byte_limit;
     s_stub_flash_written_since_arm = 0;
+}
+
+void hal_stub_flash_set_bank_count(uint8_t count)
+{
+    s_stub_flash_bank_count = (count > (uint8_t)HAL_NVM_MAX_BANKS)
+                                  ? (uint8_t)HAL_NVM_MAX_BANKS
+                                  : count;
+}
+
+void hal_stub_flash_set_prog_align(size_t align)
+{
+    s_stub_flash_prog_align = (align == 0U) ? 1U : align;
+}
+
+void hal_stub_flash_fail_erase_on_bank(int32_t bank)
+{
+    s_stub_flash_fail_erase_bank = bank;
+}
+
+uint32_t hal_stub_flash_get_erase_count(uint8_t bank)
+{
+    if (bank >= (uint8_t)HAL_NVM_MAX_BANKS) {
+        return 0U;
+    }
+    return s_stub_flash_erase_counts[bank];
 }
 
 uint32_t hal_stub_get_baudrate(void)

@@ -50,19 +50,20 @@ typedef struct {
 } nvm_payload_t;
 
 /**
- * @brief Result of booting / loading from dual-bank Flash storage.
+ * @brief Result of booting / loading from multi-bank Flash storage.
  */
 typedef enum {
-    NVM_LOAD_OK = 0,               /**< Both or latest bank valid. */
-    NVM_LOAD_RECOVERED_ONE_BANK,   /**< Newer bank torn; recovered from intact backup bank. */
+    NVM_LOAD_OK = 0,               /**< Latest bank valid; all other banks valid or cleanly erased. */
+    NVM_LOAD_RECOVERED_ONE_BANK,   /**< Torn/corrupt bank detected; recovered from latest intact bank. */
     NVM_LOAD_DEFAULTS              /**< No valid bank found; factory defaults loaded. */
 } nvm_load_status_t;
 
 /**
- * @brief Dual-bank ping-pong NVM manager state (zero heap).
+ * @brief N-bank round-robin wear-leveled NVM manager state (zero heap).
  */
 typedef struct {
     uint8_t  active_bank;
+    uint8_t  bank_count;
     uint32_t seq_num;
     bool     has_valid_bank;
 } nvm_store_t;
@@ -78,12 +79,12 @@ uint32_t nvm_crc32(const void *data, size_t len);
 void nvm_payload_set_defaults(nvm_payload_t *payload);
 
 /**
- * @brief Load latest valid payload across Bank 0 / Bank 1, falling back to defaults.
+ * @brief Load latest valid payload across banks [0 .. N-1], falling back to defaults.
  */
 nvm_load_status_t nvm_load(nvm_store_t *store, nvm_payload_t *payload);
 
 /**
- * @brief Atomically persist payload to the inactive Flash bank and verify readback.
+ * @brief Atomically persist payload to the next Flash bank in the wear-leveling ring and verify readback.
  */
 bool nvm_save(nvm_store_t *store, const nvm_payload_t *payload);
 

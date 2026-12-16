@@ -18,10 +18,38 @@ typedef enum {
 } hal_adc_channel_t;
 
 /**
- * @brief NVM Flash bank identifiers (mapped to STM32F4 Sectors 10 & 11).
+ * @brief NVM Flash bank geometry.
+ *
+ * Safety invariant: every logical bank MUST map to its own independent
+ * physical erase sector/page reserved in the linker script (never share one
+ * physical erase sector across multiple logical banks, and never overlap
+ * firmware code sectors).
+ *
+ * - STM32F407VG: fixed 2 banks mapped to reserved Sectors 10 & 11 (128 KB each,
+ *   4 KB logical slot).
+ * - Multi-page targets (e.g. STM32U385 4 KB pages) / Host SIL: configurable
+ *   N >= 2 banks via HAL_NVM_BANK_COUNT (or hal_stub_flash_set_bank_count()
+ *   on host).
  */
-#define HAL_NVM_BANK_COUNT 2U
+#ifndef HAL_NVM_BANK_SIZE
 #define HAL_NVM_BANK_SIZE  4096U
+#endif
+
+#ifndef HAL_NVM_BANK_COUNT
+#if defined(STM32F4)
+#define HAL_NVM_BANK_COUNT 2U
+#else
+#define HAL_NVM_BANK_COUNT 10U
+#endif
+#endif
+
+#ifndef HAL_NVM_MAX_BANKS
+#if defined(STM32F4)
+#define HAL_NVM_MAX_BANKS HAL_NVM_BANK_COUNT
+#else
+#define HAL_NVM_MAX_BANKS ((HAL_NVM_BANK_COUNT > 32U) ? HAL_NVM_BANK_COUNT : 32U)
+#endif
+#endif
 
 /**
  * @brief Initialize MCU clocks, GPIOs, TIM1 PWM+BKIN, ADC1, USART1, TIM3, DWT, IWDG.
@@ -130,11 +158,13 @@ uint32_t hal_irq_save(void);
 void     hal_irq_restore(uint32_t state);
 
 /**
- * @brief Flash NVM abstraction for dual-bank persistent storage.
+ * @brief Flash NVM abstraction for multi-bank wear-leveled persistent storage.
  */
-bool hal_flash_read(uint8_t bank, uint32_t offset, void *dst, size_t len);
-bool hal_flash_erase_bank(uint8_t bank);
-bool hal_flash_program(uint8_t bank, uint32_t offset, const void *src, size_t len);
+uint8_t hal_flash_bank_count(void);
+size_t  hal_flash_prog_align(void);
+bool    hal_flash_read(uint8_t bank, uint32_t offset, void *dst, size_t len);
+bool    hal_flash_erase_bank(uint8_t bank);
+bool    hal_flash_program(uint8_t bank, uint32_t offset, const void *src, size_t len);
 
 #ifndef STM32F4
 /* Host/unit-test deterministic stub inspection & fault-injection helpers. */
@@ -155,6 +185,10 @@ void     hal_stub_rx_inject_frame(const uint8_t *data, size_t len);
 size_t   hal_stub_tx_drain_step(uint8_t *out, size_t max_bytes);
 void     hal_stub_flash_reset_all(void);
 void     hal_stub_flash_fail_after_bytes(int32_t byte_limit);
+void     hal_stub_flash_set_bank_count(uint8_t count);
+void     hal_stub_flash_set_prog_align(size_t align);
+void     hal_stub_flash_fail_erase_on_bank(int32_t bank);
+uint32_t hal_stub_flash_get_erase_count(uint8_t bank);
 uint32_t hal_stub_get_baudrate(void);
 uint32_t hal_stub_get_iwdg_kicks(void);
 #endif

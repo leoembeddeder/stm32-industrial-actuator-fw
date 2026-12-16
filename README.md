@@ -41,12 +41,12 @@ Flash layout ([stm32f407vg.ld](target/stm32f407vg/stm32f407vg.ld)):
   - `FC03`, `FC04`, `FC06`, `FC16` (two-pass atomic validation), broadcast address `0`, and state-gated configuration writes (`0x06 SLAVE_DEVICE_BUSY` during motion/calibration).
   - See [docs/register_map.md](docs/register_map.md) for the complete register table.
 
-- **Dual-Bank NVM & Fault Blackbox (`src/nvm_store.c`)**:
-  - Ping-pong Bank A/B Flash storage with monotonic sequence counter, IEEE 802.3 CRC-32, and tail `commit_marker` (`0xCAFEBABE`), plus an 8-entry circular Fault Blackbox persisted across reboots.
+- **N-Bank Wear-Leveled NVM & Fault Blackbox (`src/nvm_store.c`)**:
+  - Configurable `N >= 2` round-robin Flash storage (`N = 2` on STM32F407VG Sectors 10–11; `N = 3..32` supported in HAL/host tests) with monotonic sequence counter, IEEE 802.3 CRC-32, 16-byte ECC-aligned tail `commit_marker` (`0xCAFEBABE`), `O(1)` stack scanning, and an 8-entry circular Fault Blackbox persisted across reboots.
 
 - **Architecture Decision Records**:
   - [ADR-0001: Deterministic 100 Hz Superloop & Protection Coordination](docs/adr/0001-superloop-and-protection.md)
-  - [ADR-0002: Dual-Bank Ping-Pong NVM with Commit Marker](docs/adr/0002-dual-bank-nvm.md)
+  - [ADR-0002: Multi-Bank Wear-Leveled NVM with Commit Marker](docs/adr/0002-dual-bank-nvm.md)
 
 ---
 
@@ -56,11 +56,11 @@ Measured with `arm-none-eabi-gcc 13.3.1` (`-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp
 
 ```text
    text    data     bss     dec     hex filename
-  13736       0    6648   20384    4fa0 build/arm/actuator_fw.elf
+  14152       0    6648   20800    5140 build/arm/actuator_fw.elf
 ```
 
 - Heap allocation: `0 B` (`_Min_Heap_Size = 0`, `malloc`/`free`/`calloc` poisoned at link time, `_sbrk` trapped).
-- Largest static stack frames (`-fstack-usage`): `nvm_load` (`496 B`), `nvm_save` (`480 B`), `modbus_rtu_handle_and_reply` (`288 B`), `actuator_app_init` (`136 B`), `actuator_app_step_10ms` (`112 B`) against a `4096 B` minimum stack reservation.
+- Largest static stack frames (`-fstack-usage`): `nvm_load` (`368 B`), `nvm_save` (`360 B`), `modbus_rtu_handle_and_reply` (`288 B`), `actuator_app_init` (`136 B`), `actuator_app_step_10ms` (`112 B`) against a `4096 B` minimum stack reservation.
 
 Closed-loop SIL physics results (`sim/valve_plant.c`, `R_arm = 4.6 ohm`, `V_bus = 24 V`, `14 permille` gearbox backlash, 12-bit ADC quantization + noise):
 
